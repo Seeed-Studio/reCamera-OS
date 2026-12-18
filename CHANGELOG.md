@@ -1,3 +1,12 @@
+## 0.2.7 (2026-12-18)
+
+### sg2002_recamera_emmc
+
+- New Features:
+    - Support new-batch SG2002 chips: the FSBL now recognises the Etron DDR3 fitted to the new batch (N20 2Gb KGD in the QFN88 SIP, N25 2Gb discrete); firmware built with the previous FSBL does not start on these chips, so OTA updates to the new batch failed
+- Dependencies:
+    - fsbl 5a80c12 (sophgo/fsbl weekly rls 2026.11.06), previously 92735b9 (weekly rls 2025.07.15)
+
 ## 0.2.6 (2026-10-29)
 
 ### sg2002_recamera_emmc
