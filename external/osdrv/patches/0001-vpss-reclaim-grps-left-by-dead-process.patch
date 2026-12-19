@@ -1,0 +1,182 @@
+From bd0a50d19cb15336f9882be7e08d93b0c6b23f62 Mon Sep 17 00:00:00 2001
+From: Harvest Su <suharvest@gmail.com>
+Date: Sat, 19 Dec 2026 13:24:57 +0800
+Subject: [PATCH 1/2] vpss: reclaim Grps left by a process that died without
+ destroying them
+
+Nothing in vpss_release() frees a Grp, so when the process that created it
+is killed (SIGKILL, crash, OOM) the Grp stays occupied: every later
+CreateGrp fails with "Grp(0) is occupied" (0xc0068004) until reboot.
+
+Record the creating fd as the Grp owner on CREATE_GROUP and clear it on
+DESTROY_GROUP. On fd close, stop, disable every enabled Chn, and destroy
+each Grp the fd still owns. Disabling the Chns matters: their OUT jobs live
+in the global job table and only disable_chn exits them; skipped, the next
+EnableChn fails "job init fail, already inited" and the new Grp delivers no
+frames.
+
+Tested on reCamera (SG2002, OS 0.2.2 module swapped at runtime): after
+kill -9 of a streaming app, and after a process exits with StopGrp or
+DisableChn having failed, the next app starts with 0 Grps held and gets
+118 frames in its first 5 s, no reboot.
+---
+ interdrv/vpss/chip/cv181x/vpss_core.c |  6 +++
+ interdrv/vpss/common/vpss.c           | 74 +++++++++++++++++++++++++++
+ interdrv/vpss/common/vpss.h           |  7 +++
+ interdrv/vpss/common/vpss_ioctl.c     |  6 +++
+ 4 files changed, 93 insertions(+)
+
+diff --git a/interdrv/vpss/chip/cv181x/vpss_core.c b/interdrv/vpss/chip/cv181x/vpss_core.c
+index aa07d26..4d9e85b 100644
+--- a/interdrv/vpss/chip/cv181x/vpss_core.c
++++ b/interdrv/vpss/chip/cv181x/vpss_core.c
+@@ -1552,6 +1552,12 @@ static int vpss_release(struct inode *inode, struct file *filep)
+ 		return -ENODEV;
+ 	}
+ 
++	/* Reclaim any Grp this fd created but never destroyed (e.g. the owning
++	 * process was SIGKILLed / crashed). Must run for every fd close, before
++	 * the open_count early-return below, since other fds may still hold the
++	 * device open. Uses filep as the per-fd owner token. */
++	vpss_release_owner_grps(filep);
++
+ 	i = atomic_dec_return(&open_count);
+ 	if (i) {
+ 		pr_info("vpss_close: open %d times\n", i);
+diff --git a/interdrv/vpss/common/vpss.c b/interdrv/vpss/common/vpss.c
+index 59ddf18..8b28de5 100644
+--- a/interdrv/vpss/common/vpss.c
++++ b/interdrv/vpss/common/vpss.c
+@@ -75,6 +75,15 @@ static struct cvi_vip_dev *vip_dev;
+ 
+ static struct cvi_vpss_ctx *vpssCtx[VPSS_MAX_GRP_NUM] = { [0 ... VPSS_MAX_GRP_NUM - 1] = NULL };
+ 
++/* Per-fd ownership of each Grp. Records the opaque owner token (struct file *)
++ * that created a Grp, so vpss_release() can reclaim Grps leaked by a process
++ * that died without calling DESTROY_GROUP. vpss_grp_owner_lock guards the
++ * owner slots. vpss_release() runs only after every ioctl on that fd has
++ * returned, so the fd's own CREATE/DESTROY cannot race its reclaim. Lock
++ * ordering: vpss_grp_owner_lock is taken outside vpssCtx[grp]->lock. */
++static void *vpss_grp_owner[VPSS_MAX_GRP_NUM] = { [0 ... VPSS_MAX_GRP_NUM - 1] = NULL };
++static DEFINE_MUTEX(vpss_grp_owner_lock);
++
+ // cvi_vpss_ctx in uapi, internal extension version.
+ static struct vpss_ext_ctx vpssExtCtx[VPSS_MAX_GRP_NUM];
+ 
+@@ -3432,6 +3441,71 @@ CVI_S32 vpss_destroy_grp(VPSS_GRP VpssGrp)
+ 	return CVI_SUCCESS;
+ }
+ 
++void vpss_grp_set_owner(VPSS_GRP VpssGrp, void *owner)
++{
++	if (VpssGrp < 0 || VpssGrp >= VPSS_MAX_GRP_NUM)
++		return;
++
++	mutex_lock(&vpss_grp_owner_lock);
++	vpss_grp_owner[VpssGrp] = owner;
++	mutex_unlock(&vpss_grp_owner_lock);
++}
++
++void vpss_grp_clear_owner(VPSS_GRP VpssGrp)
++{
++	if (VpssGrp < 0 || VpssGrp >= VPSS_MAX_GRP_NUM)
++		return;
++
++	mutex_lock(&vpss_grp_owner_lock);
++	vpss_grp_owner[VpssGrp] = NULL;
++	mutex_unlock(&vpss_grp_owner_lock);
++}
++
++/*
++ * Reclaim every Grp still owned by 'owner' (the closing fd). Called from
++ * vpss_release() when a process closes the vpss device - including the
++ * involuntary close the kernel performs when a process is SIGKILLed or
++ * crashes. Without this, a Grp created by the dead process stays occupied
++ * forever (vpssCtx[grp] != NULL), so the next app fails CreateGrp with
++ * "Grp occupied" and the board needs a power cycle.
++ *
++ * Only Grps that still exist are reclaimed: a well-behaved app that already
++ * called DESTROY_GROUP has both cleared vpssCtx[grp] and its owner slot.
++ */
++void vpss_release_owner_grps(void *owner)
++{
++	VPSS_GRP grp;
++	VPSS_CHN chn;
++
++	if (!owner)
++		return;
++
++	mutex_lock(&vpss_grp_owner_lock);
++	for (grp = 0; grp < VPSS_MAX_GRP_NUM; ++grp) {
++		if (vpss_grp_owner[grp] != owner)
++			continue;
++
++		vpss_grp_owner[grp] = NULL;
++
++		if (vpssCtx[grp]) {
++			CVI_TRACE_VPSS(CVI_DBG_WARN,
++				"reclaim leaked Grp(%d) on fd close\n", grp);
++			if (vpssCtx[grp]->isStarted)
++				vpss_stop_grp(grp);
++			/* destroy_grp only exits the IN jobs; each enabled Chn's OUT
++			 * jobs (global, outlive vpssCtx) are released only by
++			 * disable_chn. Leaving them inited makes the next EnableChn
++			 * fail "job init fail, already inited" and the new Grp
++			 * produces no frames. */
++			for (chn = 0; chn < vpssCtx[grp]->chnNum; ++chn)
++				if (vpssCtx[grp]->stChnCfgs[chn].isEnabled)
++					vpss_disable_chn(grp, chn);
++			vpss_destroy_grp(grp);
++		}
++	}
++	mutex_unlock(&vpss_grp_owner_lock);
++}
++
+ VPSS_GRP vpss_get_available_grp(void)
+ {
+ 	VPSS_GRP grp = 0;
+diff --git a/interdrv/vpss/common/vpss.h b/interdrv/vpss/common/vpss.h
+index 2779b21..d3aae6e 100644
+--- a/interdrv/vpss/common/vpss.h
++++ b/interdrv/vpss/common/vpss.h
+@@ -21,6 +21,13 @@ CVI_S32 vpss_create_grp(VPSS_GRP VpssGrp, const VPSS_GRP_ATTR_S *pstGrpAttr);
+ CVI_S32 vpss_destroy_grp(VPSS_GRP VpssGrp);
+ VPSS_GRP vpss_get_available_grp(void);
+ 
++/* Per-fd Grp ownership tracking, used to reclaim Grps that were leaked
++ * because the owning process died (SIGKILL/crash) without calling
++ * DESTROY_GROUP. owner is an opaque token (the struct file *). */
++void vpss_grp_set_owner(VPSS_GRP VpssGrp, void *owner);
++void vpss_grp_clear_owner(VPSS_GRP VpssGrp);
++void vpss_release_owner_grps(void *owner);
++
+ CVI_S32 vpss_start_grp(VPSS_GRP VpssGrp);
+ CVI_S32 vpss_stop_grp(VPSS_GRP VpssGrp);
+ 
+diff --git a/interdrv/vpss/common/vpss_ioctl.c b/interdrv/vpss/common/vpss_ioctl.c
+index 3d81dbe..c51e069 100644
+--- a/interdrv/vpss/common/vpss_ioctl.c
++++ b/interdrv/vpss/common/vpss_ioctl.c
+@@ -62,6 +62,10 @@ long vpss_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			(struct vpss_crt_grp_cfg *)kdata;
+ 
+ 		ret = vpss_create_grp(cfg->VpssGrp, &cfg->stGrpAttr);
++		/* Record this fd as the owner so the Grp is reclaimed if the
++		 * process dies without an explicit DESTROY_GROUP. */
++		if (ret == CVI_SUCCESS)
++			vpss_grp_set_owner(cfg->VpssGrp, filp);
+ 		break;
+ 	}
+ 
+@@ -70,6 +74,8 @@ long vpss_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		VPSS_GRP VpssGrp = *((VPSS_GRP *)kdata);
+ 
+ 		ret = vpss_destroy_grp(VpssGrp);
++		if (ret == CVI_SUCCESS)
++			vpss_grp_clear_owner(VpssGrp);
+ 		break;
+ 	}
+ 
+-- 
+2.43.0
+

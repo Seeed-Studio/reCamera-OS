@@ -1,0 +1,199 @@
+From fa86e2e62661bec5b8e4db93b1aa05e20db05771 Mon Sep 17 00:00:00 2001
+From: Harvest Su <suharvest@gmail.com>
+Date: Sat, 19 Dec 2026 13:24:57 +0800
+Subject: [PATCH 2/2] cvi_vc_drv: release VENC chns left by a dead process;
+ stop bind thread on destroy
+
+cvi_vc_drv_release() does nothing, so a VENC chn created by a process that
+was killed stays allocated with its bind-mode kthread still running. The
+next app's StartRecvFrame sees currBindMode still set and starts no thread
+of its own; the old thread keeps consuming the VPSS frames (the next app
+got 2 frames in 5 s instead of 118).
+
+- Record the creating fd per chn on CREATE_CHN, clear it on DESTROY_CHN.
+  On fd close, if the fd still owns the chn: sys_unbind its source,
+  StopRecvFrame, DestroyChn. The unbind comes first because StopRecvFrame
+  only stops the kthread once sys_unbind has cleared enable_bind_mode.
+  The source is found by scanning bind_nodes; the exported
+  sys_get_bindbydst() passes pstSrcChn as both arguments and cannot be
+  used.
+- In CVI_VENC_DestroyChn, stop the bind-mode kthread if it is still
+  running. When an app's SYS_UnBind fails and it destroys the chn anyway,
+  the kthread otherwise keeps running on the freed chn handle: an Oops in
+  h26x_event_handler on the next start, or a hang in the next teardown.
+
+The userspace library keeps /dev/cvi_venc<N> open from CreateChn until
+DestroyChn succeeds, so the creating fd closes exactly when its owner is
+gone.
+
+Tested on reCamera (SG2002, OS 0.2.2 module swapped at runtime): kill -9
+with H.265 bound to VPSS, kill -9 with H.264 sent by the app, and process
+exit after UnBind/StopRecvFrame/ResetChn failed: the next app gets 118
+frames in its first 5 s. In-process restart after an UnBind or
+StopRecvFrame failure no longer oopses or hangs.
+---
+ interdrv/cvi_vc_drv/cvi_vc_drv.c          | 58 +++++++++++++++++++++++
+ interdrv/cvi_vc_drv/module/src/cvi_venc.c | 37 +++++++++++----
+ 2 files changed, 85 insertions(+), 10 deletions(-)
+
+diff --git a/interdrv/cvi_vc_drv/cvi_vc_drv.c b/interdrv/cvi_vc_drv/cvi_vc_drv.c
+index ae06279..71e91ae 100644
+--- a/interdrv/cvi_vc_drv/cvi_vc_drv.c
++++ b/interdrv/cvi_vc_drv/cvi_vc_drv.c
+@@ -7,6 +7,9 @@
+ #include "cvi_vc_drv_proc.h"
+ #include "vcodec_cb.h"
+ #include "vdi_osal.h"
++#include "sys.h"
++
++extern struct _BIND_NODE_S bind_nodes[BIND_NODE_MAXNUM];
+ 
+ extern int VPU_IsBusy(unsigned int coreIdx);
+ 
+@@ -85,6 +88,46 @@ static int cvi_vc_drv_open(struct inode *inode, struct file *filp)
+ 	return 0;
+ }
+ 
++/*
++ * Per-fd ownership of each VENC chn, used to reclaim a chn whose process died
++ * (SIGKILL / crash) without DESTROY_CHN. The userspace library keeps
++ * /dev/cvi_venc<N> open from CreateChn until DestroyChn succeeds, so the
++ * creating fd closes exactly when the owner is gone. Guarded by vencSemArry[].
++ */
++static struct file *venc_chn_owner[VENC_MAX_CHN_NUM];
++
++/*
++ * Tear the chn down the way a well-behaved app does: unbind first, because
++ * StopRecvFrame only stops the bind-mode kthread once sys_unbind has cleared
++ * enable_bind_mode. Skipping it leaves the kthread running on the leaked chn
++ * (it steals the next app's frames) or, after DestroyChn, on freed memory.
++ * sys_get_bindbydst() is unusable (it passes src twice), so scan bind_nodes.
++ */
++static void venc_reclaim_chn(unsigned int minor)
++{
++	MMF_CHN_S dst = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = minor };
++	MMF_CHN_S src;
++	CVI_U32 i, j;
++	bool found = false;
++
++	for (i = 0; i < BIND_NODE_MAXNUM && !found; ++i) {
++		if (!bind_nodes[i].bUsed)
++			continue;
++		for (j = 0; j < bind_nodes[i].dsts.u32Num; ++j) {
++			if (CHN_MATCH(&bind_nodes[i].dsts.astMmfChn[j], &dst)) {
++				src = bind_nodes[i].src;
++				found = true;
++				break;
++			}
++		}
++	}
++	if (found)
++		sys_unbind(&src, &dst);
++
++	CVI_VENC_StopRecvFrame(minor);
++	CVI_VENC_DestroyChn(minor);
++}
++
+ static long cvi_vc_drv_venc_ioctl(struct file *filp, u_int cmd, u_long arg)
+ {
+ 	unsigned int minor = iminor(file_inode(filp));
+@@ -106,12 +149,16 @@ static long cvi_vc_drv_venc_ioctl(struct file *filp, u_int cmd, u_long arg)
+ 		s32Ret = CVI_VENC_CreateChn(minor, &stChnAttr);
+ 		if (s32Ret != CVI_SUCCESS) {
+ 			pr_err("CVI_VENC_CreateChn with %d\n", s32Ret);
++		} else if (minor < VENC_MAX_CHN_NUM) {
++			venc_chn_owner[minor] = filp;
+ 		}
+ 	} break;
+ 	case CVI_VC_VENC_DESTROY_CHN: {
+ 		s32Ret = CVI_VENC_DestroyChn(minor);
+ 		if (s32Ret != CVI_SUCCESS) {
+ 			pr_err("CVI_VENC_DestroyChn with %d\n", s32Ret);
++		} else if (minor < VENC_MAX_CHN_NUM) {
++			venc_chn_owner[minor] = NULL;
+ 		}
+ 	} break;
+ 	case CVI_VC_VENC_RESET_CHN: {
+@@ -1352,6 +1399,17 @@ static int cvi_vc_drv_release(struct inode *inode, struct file *filp)
+ 	unsigned int minor = iminor(inode);
+ 
+ 	pr_info("close channel no. %u\n", minor);
++
++	/* Only venc fds are ever recorded as owners, so vdec fds never match. */
++	if (minor < VENC_MAX_CHN_NUM && venc_chn_owner[minor] == filp) {
++		down(&vencSemArry[minor]);
++		if (venc_chn_owner[minor] == filp) {
++			venc_chn_owner[minor] = NULL;
++			pr_warn("reclaim leaked venc chn %u on fd close\n", minor);
++			venc_reclaim_chn(minor);
++		}
++		up(&vencSemArry[minor]);
++	}
+ 	return 0;
+ }
+ 
+diff --git a/interdrv/cvi_vc_drv/module/src/cvi_venc.c b/interdrv/cvi_vc_drv/module/src/cvi_venc.c
+index 4881e30..b85e3a4 100644
+--- a/interdrv/cvi_vc_drv/module/src/cvi_venc.c
++++ b/interdrv/cvi_vc_drv/module/src/cvi_venc.c
+@@ -3109,6 +3109,23 @@ CVI_S32 CVI_VENC_StartRecvFrame(VENC_CHN VeChn,
+ 	return s32Ret;
+ }
+ 
++/* Stop the bind-mode kthread (venc_event_handler / h26x_event_handler),
++ * whose data pointer is pChnHandle. */
++static void cviVencStopBindThread(venc_chn_context *pChnHandle)
++{
++	venc_chn_vars *pChnVars = pChnHandle->pChnVars;
++	struct cvi_venc_vb_ctx *pVbCtx = pChnHandle->pVbCtx;
++
++	SEMA_POST(&pChnVars->sem_release);
++	pChnHandle->bChnEnable = CVI_FALSE;
++	SEMA_POST(&pVbCtx->vb_jobs.sem);
++	kthread_stop(pVbCtx->thread);
++	pVbCtx->thread = NULL;
++	pVbCtx->currBindMode = CVI_FALSE;
++	SEMA_POST(&pChnVars->sem_send);
++	CVI_VENC_SYNC("venc_event_handler end\n");
++}
++
+ CVI_S32 CVI_VENC_StopRecvFrame(VENC_CHN VeChn)
+ {
+ #ifdef RPC_MULTI_PROCESS
+@@ -3133,16 +3150,8 @@ CVI_S32 CVI_VENC_StopRecvFrame(VENC_CHN VeChn)
+ 	pChnVars = pChnHandle->pChnVars;
+ 	pVbCtx = pChnHandle->pVbCtx;
+ 
+-	if (IF_WANNA_DISABLE_BIND_MODE()) {
+-		SEMA_POST(&pChnVars->sem_release);
+-		pChnHandle->bChnEnable = CVI_FALSE;
+-		SEMA_POST(&pVbCtx->vb_jobs.sem);
+-		kthread_stop(pVbCtx->thread);
+-		pVbCtx->thread = NULL;
+-		pVbCtx->currBindMode = CVI_FALSE;
+-		SEMA_POST(&pChnVars->sem_send);
+-		CVI_VENC_SYNC("venc_event_handler end\n");
+-	}
++	if (IF_WANNA_DISABLE_BIND_MODE())
++		cviVencStopBindThread(pChnHandle);
+ 
+ 	pChnVars->chnState = VENC_CHN_STATE_STOP_ENC;
+ 	handle->chn_status[VeChn] = VENC_CHN_STATE_STOP_ENC;
+@@ -3717,6 +3726,14 @@ CVI_S32 CVI_VENC_DestroyChn(VENC_CHN VeChn)
+ 	pChnVars = pChnHandle->pChnVars;
+ 	pVbCtx = pChnHandle->pVbCtx;
+ 
++	/* StopRecvFrame stops the bind-mode kthread only after sys_unbind; if the
++	 * app destroys the chn while still bound (unbind failed or skipped), the
++	 * kthread would keep running on the freed pChnHandle. */
++	if (pVbCtx->currBindMode == CVI_TRUE && pVbCtx->thread) {
++		pr_warn("venc chn %d destroyed while bound, stop bind thread\n", VeChn);
++		cviVencStopBindThread(pChnHandle);
++	}
++
+ 	chn.s32ChnId = pChnHandle->VeChn;
+ 	base_mod_jobs_exit(chn, CHN_TYPE_IN);
+ 
+-- 
+2.43.0
+
