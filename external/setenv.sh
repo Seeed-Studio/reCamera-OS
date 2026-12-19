@@ -50,6 +50,20 @@ rsync_dir $EXTERNAL/linux/drivers/fgh100m/ linux_5.10/drivers/net/wireless/fgh10
 # driver: sg200x is soft link to cv182x
 rsync -av $EXTERNAL/SensorSupportList/ $PROJECT_OUT/cvi_mpi/component/isp/
 
+# patch osdrv (vendor kernel drivers, pinned to sophgo/osdrv)
+pushd $PROJECT_OUT/osdrv
+for patch in "$EXTERNAL/osdrv/patches"/*.patch; do
+    # Skip if no patch files match
+    [ -f "$patch" ] || continue
+
+    echo "Applying osdrv patch: $(basename "$patch")"
+    patch -p1 < "$patch" || {
+        echo "Error: Failed to apply $patch"
+        exit 1
+    }
+done
+popd
+
 # patch linux kernel
 # Apply all patches from the external patches directory
 pushd $PROJECT_OUT/$LINUX_DIR
