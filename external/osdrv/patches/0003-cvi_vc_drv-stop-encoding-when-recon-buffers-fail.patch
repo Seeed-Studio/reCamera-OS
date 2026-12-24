@@ -1,0 +1,82 @@
+From a941a4a19fc33c7b8ec5d5221ab8d77e0cbb2f7e Mon Sep 17 00:00:00 2001
+From: Harvest Su <suharvest@gmail.com>
+Date: Thu, 24 Dec 2026 08:16:18 +0800
+Subject: [PATCH] cvi_vc_drv: stop encoding a channel whose recon buffers
+ failed to allocate
+
+CVI_VENC_SendFrame allocates the H.26x reconstruction buffers on the
+first frame (_cviVencRegVbBuf -> CVI_H26X_OP_REG_VB_BUFFER ->
+cviInitAddrRemap) and ignored the result. When the ION carveout is
+exhausted the allocation fails, the frame is encoded anyway, and the
+stream copy faults:
+
+  fail to allocate recon buffer, 0
+  CVI_H26X_OP_REG_VB_BUFFER, -11
+  Unable to handle kernel paging request
+  __memcpy <- cviCopyStreamToBuf <- cviPutEsInPack <- cviEncode264Header
+  <- cviVEncEncOnePic <- CVI_VENC_SendFrame
+
+Check the result: on failure mark the channel and return
+CVI_ERR_VENC_NOBUF for this and every later frame. No retry, since each
+failed ION allocation dumps the whole heap to the console.
+
+Tested on reCamera (cv181x) with the carveout filled by TPU models: the
+stock driver oopses; with this change the channel reports the error,
+the app keeps running without video, and ION is freed on exit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ interdrv/cvi_vc_drv/module/include/venc.h |  1 +
+ interdrv/cvi_vc_drv/module/src/cvi_venc.c | 17 ++++++++++++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/interdrv/cvi_vc_drv/module/include/venc.h b/interdrv/cvi_vc_drv/module/include/venc.h
+index 6d8a626..231ec1f 100644
+--- a/interdrv/cvi_vc_drv/module/include/venc.h
++++ b/interdrv/cvi_vc_drv/module/include/venc.h
+@@ -79,6 +79,7 @@ typedef struct _venc_chn_vars {
+ 	CVI_S32 s32BindModeGetStreamRet;
+ 	CVI_U32 u32FirstPixelFormat;
+ 	CVI_BOOL bSendFirstFrm;
++	CVI_BOOL bRegVbFailed; /* recon buffers not allocated: the channel cannot encode */
+ 	CVI_U32 u32Stride[3];
+ 	VIDEO_FRAME_INFO_S stFrameInfo;
+ 	VENC_ROI_ATTR_S stRoiAttr[8];
+diff --git a/interdrv/cvi_vc_drv/module/src/cvi_venc.c b/interdrv/cvi_vc_drv/module/src/cvi_venc.c
+index b85e3a4..78b5ac3 100644
+--- a/interdrv/cvi_vc_drv/module/src/cvi_venc.c
++++ b/interdrv/cvi_vc_drv/module/src/cvi_venc.c
+@@ -2373,6 +2373,9 @@ CVI_S32 CVI_VENC_SendFrame(VENC_CHN VeChn, const VIDEO_FRAME_INFO_S *pstFrame,
+ 		return CVI_ERR_VENC_INIT;
+ 	}
+ 
++	if (pChnVars->bRegVbFailed)
++		return CVI_ERR_VENC_NOBUF;
++
+ 	if (pChnVars->bSendFirstFrm == false) {
+ 		CVI_BOOL bCbCrInterleave = 0;
+ 		CVI_BOOL bNV21 = 0;
+@@ -2403,7 +2406,19 @@ CVI_S32 CVI_VENC_SendFrame(VENC_CHN VeChn, const VIDEO_FRAME_INFO_S *pstFrame,
+ 
+ 		if (pChnHandle->pChnAttr->stVencAttr.enType == PT_H264 ||
+ 		    pChnHandle->pChnAttr->stVencAttr.enType == PT_H265) {
+-			_cviVencRegVbBuf(VeChn);
++			/*
++			 * The reconstruction buffers are allocated here, on the
++			 * first frame. Encoding without them oopses in
++			 * cviCopyStreamToBuf, so refuse this and every later
++			 * frame. No retry: each failed ION allocation dumps the
++			 * whole heap to the console.
++			 */
++			s32Ret = _cviVencRegVbBuf(VeChn);
++			if (s32Ret != CVI_SUCCESS) {
++				CVI_VENC_ERR("chn %d: no reconstruction buffers (out of ION?), not encoding\n", VeChn);
++				pChnVars->bRegVbFailed = CVI_TRUE;
++				return CVI_ERR_VENC_NOBUF;
++			}
+ 		}
+ 
+ 		pChnVars->u32FirstPixelFormat =
+-- 
+2.43.0
+
