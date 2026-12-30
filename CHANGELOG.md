@@ -1,3 +1,21 @@
+## 0.2.8 (2026-12-29)
+
+### sg2002_recamera_emmc
+
+- New Features:
+    - sscma-node: Home Assistant MQTT discovery component; AprilTag component (ArUco dictionaries)
+- Bug Fixes:
+    - osdrv: VPSS groups and VENC channels left by a process that died are released when the device node is closed, so the video pipeline can start again after sscma-node restarts (previously needed a reboot)
+    - osdrv: an H.264/H.265 channel whose reconstruction buffers cannot be allocated (ION exhausted) stops encoding and returns an error instead of crashing the kernel on the first frame
+    - sscma-node: hardened video lifecycle state machine (teardown barriers, retryable PARTIAL state reclaimed at the next entry point, no self-deadlock on the runtime lock); stops on a flag set by the signal handler and tears the pipeline down in the main thread instead of inside the handler
+    - sscma-node: release every VPSS/VENC/VI resource on teardown and on a failed start; fix an iterator invalidation in `NodeFactory::clear`
+    - sscma-node: fixed 10 fps stream limit and frame-rate control (VPSS hardware frame-rate control restricted to offline mode, online encoder rate decoupled, unbound pump frames gated)
+    - Node-RED sscma node no longer reports `Node already exists` after an MQTT reconnect (treats EEXIST on a replayed create as connected)
+- Dependencies:
+    - sscma-example-sg200x 0.2.6 (sscma-node + supervisor, upstream main incl. PR #44-#51), previously 0.2.5
+    - sscma-micro d106483 (sscma-example-sg200x submodule, upstream main incl. PR #104-#107), previously e830d54
+    - node-red-contrib-sscma 0.3.8 (upstream npm), previously 0.3.7
+
 ## 0.2.7 (2026-12-18)
 
 ### sg2002_recamera_emmc
