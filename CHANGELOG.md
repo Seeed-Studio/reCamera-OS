@@ -15,6 +15,8 @@
     - sscma-example-sg200x 0.2.6 (sscma-node + supervisor, upstream main incl. PR #44-#51), previously 0.2.5
     - sscma-micro d106483 (sscma-example-sg200x submodule, upstream main incl. PR #104-#107), previously e830d54
     - node-red-contrib-sscma 0.3.8 (upstream npm), previously 0.3.7
+- Build:
+    - Node-RED module dependencies are pinned by a lockfile (`npm ci`), so builds no longer pick up whatever transitive versions npm resolves that day
 
 ## 0.2.7 (2026-12-18)
 
