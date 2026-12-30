@@ -29,14 +29,12 @@ define SSCMA_NODE_INSTALL_TARGET_CMDS
 	# Create the necessary directories for node-red
 	mkdir -p $(TARGET_DIR)/home/recamera/.node-red/node_modules
 
-	# Install npm packages
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red node-red-contrib-sscma@0.3.8
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red node-red-contrib-os
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red node-red-contrib-seeed-canbus
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red node-red-contrib-seeed-recamera
-
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red @flowfuse/node-red-dashboard@1.26.0
-	$(NPM) install --no-audit --no-update-notifier --no-fund --save --save-prefix=~ --production --engine-strict --prefix $(TARGET_DIR)/home/recamera/.node-red socketcan@4.3.2
+	# Install npm packages strictly as pinned by package-lock.json (see
+	# package-lock.json / package.json in this directory). npm ci refuses to
+	# run if package.json and the lockfile disagree, so a version bump of one
+	# of the six modules has to be done in both files together.
+	cp $(SSCMA_NODE_PKGDIR)/package.json $(SSCMA_NODE_PKGDIR)/package-lock.json $(TARGET_DIR)/home/recamera/.node-red/
+	$(NPM) ci --prefix $(TARGET_DIR)/home/recamera/.node-red --no-audit --no-update-notifier --no-fund --omit=dev --engine-strict
 
 	# Install the executable file
 	$(INSTALL) -D -m 0755 $(@D)/solutions/sscma-node/build/sscma-node $(TARGET_DIR)/usr/local/bin/sscma-node

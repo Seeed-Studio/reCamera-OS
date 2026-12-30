@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "@flowfuse/node-red-dashboard": "~1.26.0",
+    "node-red-contrib-os": "~0.2.1",
+    "node-red-contrib-seeed-canbus": "~0.0.7",
+    "node-red-contrib-seeed-recamera": "~0.0.9",
+    "node-red-contrib-sscma": "~0.3.8",
+    "socketcan": "~4.3.2"
+  }
+}
